@@ -1,0 +1,6 @@
+{
+  "crons": [
+    { "path": "/api/cron/daily-leads", "schedule": "0 6 * * *" },
+    { "path": "/api/cron/sponsor-leads", "schedule": "0 9 * * *" }
+  ]
+}

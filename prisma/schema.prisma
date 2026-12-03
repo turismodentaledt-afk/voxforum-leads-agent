@@ -1,0 +1,539 @@
+// ============================================================================
+// VOXFORUM LEADS AGENT — databaza e vet, krejt e ndarë nga VoxForum.
+// Kjo lidhet me Supabase Postgres (projekt i ri, jo databaza e VoxForum).
+// ============================================================================
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// Një pjesëmarrës i VoxForum që ka hyrë në trial e Agjentit.
+// participantId = i njëjti "userId"/identity që përdor VoxForum + LiveKit,
+// kjo është "ura" e vetme mes dy sistemeve (shih shënimin te lib/README).
+model TrialParticipant {
+  id               String    @id @default(uuid())
+  participantId    String    @unique // = userId i VoxForum = identity në LiveKit
+  discussionSlug   String
+  email            String
+  name             String
+  status           String    @default("pending_transcript")
+  // pending_transcript -> active -> ending_soon -> expired -> subscribed / churned
+
+  // E RE: dallon studentët (kërkim pune/intership, falas deri sa gjejnë ose
+  // ndalojnë vetë) nga participants normalë (biznes/freelancer, 30 ditë
+  // trial pastaj abonim). Default "business" -> asnjë rresht ekzistues s'preket.
+  participantType     String    @default("business") // "business" | "student"
+  jobSearchStoppedAt  DateTime? // kur klikoi "e gjeta" ose "ndalo" — nga ai moment s'kërkohet më
+  jobSearchStopReason String?   // "found_it" | "manual_stop"
+
+  // E RE (produkt i pavarur nga VoxForum): nga vjen klienti dhe sa ka rënë dakord të paguajë.
+  //   source "voxforum" = hyri nga diskutimet (trial)  |  "direct" = regjistrim i vetë klientit
+  //   status ka tani edhe "pending_payment" (regjistruar, s'ka paguar ende -> agjenti s'punon)
+  // SHËNIM: "trialEndsAt" është tani data kur MBARON qasja (viti i paguar), jo vetëm trial.
+  source           String    @default("voxforum")
+  phone            String?
+  signupPriceEur   Int?      // çmimi i kyçur kur klienti filloi pagesën (standard ose promo)
+  promoCode        String?
+
+  // E RE: llogari me email + fjalëkalim (scrypt). null = s'ka vendosur ende fjalëkalim
+  // (p.sh. hyri nga VoxForum) — e vendos me "Forgot password"/ftesë.
+  passwordHash     String?
+  // Gjuha e email-eve, dokumenteve dhe tekstit të gjeneruar nga sistemi (null = automatike sipas vendit të kërkimit)
+  locale           String?
+  emailVerifiedAt  DateTime?
+  lastLoginAt      DateTime?
+
+  // Të dhënat e faturimit (plotësohen te /renew; kopjohen te çdo faturë si "snapshot").
+  billingCompany   String?
+  billingAddress   String?
+  billingTaxId     String?   // NIPT/NUI/VAT ID i klientit (opsional për persona fizikë)
+  billingCountry   String?
+
+  // Cron i rifillueshëm: çdo klient përpunohet NJË herë në ditë (shih claimForToday te cron).
+  lastDailyProcessedAt DateTime?
+
+  trialStartedAt   DateTime  @default(now())
+  trialEndsAt      DateTime
+  serviceProfile   ServiceProfile?
+  leads            Lead[]
+  runs             AgentRun[]
+  notifications    AdminNotification[]
+  createdAt        DateTime  @default(now())
+  updatedAt        DateTime  @updatedAt
+
+  @@index([status])
+  @@index([trialEndsAt])
+  @@index([email])
+}
+
+// Rezultati i hapit "Extraction": çfarë ofron ky pjesëmarrës + ku duhet kërkuar.
+model ServiceProfile {
+  id                 String            @id @default(uuid())
+  participant        TrialParticipant  @relation(fields: [participantId], references: [participantId])
+  participantId      String            @unique
+  rawTranscript      String            // transkripti i pastër, vetëm i tij (nga LiveKit Egress)
+  serviceSummary     String            // p.sh. "sherbime kontabiliteti per biznese te vogla"
+  targetIndustries   String[]          // p.sh. ["software", "restorante", "klinika"]
+  location           String            // qyteti/zona e vendosur nga pjesëmarrësi
+  locationRadiusKm   Int               @default(15)
+  confirmedByUser    Boolean           @default(false)
+  // E RE: kush është klienti IDEAL (jo vetëm industri) dhe kush NUK duhet
+  // kurrë të dalë (konkurrentë, agjenci të të njëjtit lloj). Nxirren nga AI
+  // te transkripti dhe përdoren nga kualifikuesi (lib/lead-qualifier.ts).
+  idealCustomer      String?
+  avoidTypes         String[]          @default([])
+  // Vendndodhja e strukturuar (zgjidhet nga lista): kodi ISO + qyteti. "location" mbetet tekst i lexueshëm.
+  countryCode        String?
+  city               String?
+  // Industritë e përkthyera në gjuhën e vendit të kërkimit (cache): { locale, terms: { "restaurants": "Restaurants" } }
+  industriesLocal    Json?
+  createdAt          DateTime          @default(now())
+  updatedAt          DateTime          @updatedAt
+}
+
+// ============================================================================
+// DY ENGINE TË NDARË (siç u kërkua): Sponsor Lead Engine + Participant Lead
+// Engine. Dizajn: dy FK nullable (sponsorId/participantId) + enum
+// diskriminues (sourceType) — jo string të lira (mungon referential
+// integrity), jo modele krejt të dyfishuara (dublikim i panevojshëm).
+// ============================================================================
+
+enum LeadSourceType {
+  SPONSOR_DAILY          // Sponsor Lead Engine — i pavarur nga diskutimet
+  PARTICIPANT_TRANSCRIPT // Participant Lead Engine — nga transkripti i vet personit
+  STUDENT_JOB_SEARCH     // E RE: kërkim pune/intership për studentë, jo kompani
+}
+
+enum AgentRunStatus {
+  RUNNING
+  COMPLETED
+  FAILED
+  CANCELLED
+}
+
+// Një kompani/kontakt i gjetur dhe i dërguar (ose gati për dërgim).
+model Lead {
+  id               String            @id @default(uuid())
+
+  // I RUAJTUR PA NDRYSHIM për leads ekzistuese (Participant Lead Engine).
+  // U BË OPSIONALE (nga e detyrueshme) vetëm për të lejuar leads të reja të
+  // sponsorëve pa pjesëmarrës — migrim jo-shkatërrues, rreshtat ekzistues
+  // mbeten të paprekur, e kanë tashmë këtë fushë të mbushur.
+  participant      TrialParticipant? @relation(fields: [participantId], references: [participantId])
+  participantId    String?
+
+  // E RE: Sponsor Lead Engine
+  sponsor          SponsorAccount?   @relation(fields: [sponsorId], references: [id])
+  sponsorId        String?
+
+  // E RE: dallon nga cili engine erdhi — DEFAULT për rreshtat ekzistues =
+  // PARTICIPANT_TRANSCRIPT (backfill automatik gjatë migrimit, s'kërkon
+  // ndërhyrje manuale).
+  sourceType       LeadSourceType    @default(PARTICIPANT_TRANSCRIPT)
+
+  // E RE: gjurmueshmëri te xhirimi konkret që e krijoi (shih AgentRun).
+  run              AgentRun?         @relation(fields: [runId], references: [id])
+  runId            String?
+
+  // E RE: rezultat i hapit "AI Qualification" (vetëm Sponsor Engine e
+  // përdor për tani — Participant Engine mbetet siç ishte, s'e prek).
+  confidence       Int?
+  qualificationReason String?
+
+  companyName      String
+  website          String
+  contactEmail     String?
+  contactPhone     String?
+  contactPersonName String?          // nëse gjendet emër specifik (manager/admin)
+  contactSource    String            // "manager" | "admin" | "generic" | "form_only" | "n/a" (job leads)
+  industryMatched  String            // kategoria konkrete që u kërkua
+  reasonMatched    String            // shpjegimi i shkurtër i dërguar te pjesëmarrësi/sponsori
+  jobTitle         String?           // VETËM për STUDENT_JOB_SEARCH — titulli i punës/intership-it
+  jobPostedAt      String?           // VETËM për STUDENT_JOB_SEARCH — kur u postua (tekst nga Google Jobs, p.sh. "3 days ago")
+  status           String            @default("sent")
+  // sent -> contacted -> no_response -> in_conversation -> converted -> not_relevant
+  // (SHËNIM: sistemi i ri i statuseve New/Reviewed/Approved/etj është pikë 6,
+  // e QËLLIMSHME jashtë këtij batch-i — s'e prek ende, siç u vendos.)
+  feedback         Feedback?
+  agentContactRequested Boolean      @default(false) // "kontaktoje ti per mua"
+  agentContactSentAt    DateTime?
+  // E RE: ruajmë nënshkrimin e përdorur në email-in fillestar, që follow-up-i
+  // (nëse dërgohet) të përdorë TË NJËJTIN emër/telefon, pa i kërkuar
+  // participant-it t'i japë sërish.
+  senderDisplayName     String?
+  senderPhone           String?
+  // E RE: follow-up PROFESIONAL, JO BEZDISËS — maksimumi 1 follow-up
+  // gjithsej (shih lib/follow-up-engine.ts), pastaj ndalon vetë.
+  followUpCount          Int         @default(0)
+  followUpStoppedReason  String?     // "max_reached" | "feedback_given" | null (ende aktiv)
+
+  // Përgjigje hyrëse (inbound) nga kompania e kontaktuar — kapur përmes
+  // Resend inbound webhook, klasifikuar nga Groq (1 thirrje për përgjigje
+  // REALE, jo gjatë kërkimit). Asgjë s'fshihet — çdo përgjigje përcillet.
+  replyReceivedAt        DateTime?
+  replyClassification    String?     // "positive" | "neutral" | "negative"
+  replyPreview           String?
+  sentAt           DateTime          @default(now())
+  createdAt        DateTime          @default(now())
+
+  @@index([participantId, status])
+  @@index([sponsorId, status])
+  @@index([companyName, participantId]) // ndihmon filtrin anti-dublikatë (participant)
+  @@index([companyName, sponsorId])     // ndihmon filtrin anti-dublikatë (sponsor)
+  @@index([sourceType])
+}
+
+// Feedback i shkurtër i pjesëmarrësit për një lead specifik.
+model Feedback {
+  id           String   @id @default(uuid())
+  lead         Lead     @relation(fields: [leadId], references: [id])
+  leadId       String   @unique
+  outcome      String   // "relevant" | "not_relevant" | "converted" | "no_response"
+  note         String?
+  receivedAt   DateTime @default(now())
+}
+
+// Abonimi pas trial-it (fusha billing minimale — pa hyrë në detaje pagese këtu).
+model Subscription {
+  id               String   @id @default(uuid())
+  participantId    String   @unique
+  plan             String   @default("trial") // trial | monthly_90 | sponsor_included
+  status           String   @default("trial")  // trial | active | cancelled | expired
+  monthlyPriceEur  Int?
+  startedAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+}
+
+// I VENDOSUR MANUALISHT NGA ADMINI (ti), kurrë automatikisht — sepse kush
+// është sponsor me paketën 2500€ (leads included) është kontratë biznesi,
+// jo diçka që sistemi mund ta hamendësojë nga transkripti apo databaza.
+// E kontrollon Agjenti kur dikush nga ky domain/email bëhet speaker:
+// nëse ekziston këtu -> leads pa limit 30-ditësh, pa ofertën 90€.
+model SponsorAccount {
+  id            String   @id @default(uuid())
+  companyName   String
+  contactEmail  String   @unique // email-i i personit që do marrë leads-et
+  emailDomain   String?          // opsionale: p.sh. "kompania.al" për të njohur çdo pjesëmarrës të asaj kompanie
+  hasLeadsIncluded Boolean @default(true) // false = paketa 2000€ (vetëm platformë, pa leads)
+  yearlyPriceEur   Int     @default(2500)
+  contractEndsAt   DateTime // KRITIKE: pa këtë, cron-i s'e di kur të çaktivizojë vetë
+  addedByAdminAt   DateTime @default(now())
+  active           Boolean @default(true)
+  notes            String?
+
+  // ============ E RE: fushat e Sponsor Lead Engine ============
+  // Këto PËRSHKRUAJNË shërbimin e sponsorit (jo VoxForum) — burimi i
+  // vetëm i informacionit për "search strategy", pikërisht siç u kërkua:
+  // "Sponsor Service -> Internet Search -> Leads", pa pritur diskutim.
+  website          String?
+  description      String?          // "Fusha më e rëndësishme" — çfarë ofron sponsori
+  industry         String?
+  countries        String[]         @default([]) // tregjet/zonat për kërkim
+  targetKeywords   String[]         @default([]) // fjalëkyçe kërkimi (industri klientësh)
+  excludedKeywords String[]         @default([]) // për të filtruar rezultate jo-relevante
+
+  // Kontrolle operacionale (kill switch specifik për sponsorin, jo global —
+  // "Emergency Controls" globale mbeten jashtë këtij batch-i, siç u vendos)
+  agentEnabled     Boolean @default(true)
+  maxLeadsPerRun   Int     @default(3)
+  maxEmailsPerDay  Int     @default(1)
+  minConfidence    Int     @default(60) // 0-100, prag i AI Qualification
+
+  lastRunAt        DateTime?
+
+  leads   Lead[]
+  runs    AgentRun[]
+}
+
+// Rresht i vetëm (singleton) — kontrollon modalitetin TEST/LIVE të agjentit.
+// TEST: leads-et shkojnë te email-i yt (testModeEmail), me identifikim të
+// qartë për cilin pjesëmarrës janë, pa linqe veprimi (feedback/kontakto).
+// LIVE: leads-et shkojnë normalisht te vetë pjesëmarrësit.
+// Fillon në TEST si default i sigurt.
+model AgentSettings {
+  id            String  @id @default("singleton")
+  testMode      Boolean @default(true)
+  testModeEmail String?
+
+  // EMERGENCY CONTROLS — backend-enforced, kontrolluar në çdo cron/engine
+  // PARA çdo veprimi. Scheduled cron jobs i respektojnë këto pa përjashtim.
+  stopAllAgents Boolean @default(false) // ndalon çdo run (sponsor + participant)
+  stopAllSearch Boolean @default(false) // lejon run-in të fillojë, por s'kërkon në internet
+  stopAllEmails Boolean @default(false) // lejon kërkimin/kualifikimin, por s'dërgon asnjë email
+
+  updatedAt     DateTime @updatedAt
+}
+
+// Çdo xhirim i Agjentit — sponsor ditor, OSE participant ditor. E njëjta
+// formë të dhënash për të dyja (kjo pjesë praktike NUK ka nevojë të jetë
+// e dyfishuar), por çdo rresht i përket VETËM njërit engine (sourceType +
+// saktësisht 1 nga sponsorId/participantId i mbushur — zbatuar në kod).
+model AgentRun {
+  id               String          @id @default(uuid())
+  sourceType       LeadSourceType
+  sponsor          SponsorAccount? @relation(fields: [sponsorId], references: [id])
+  sponsorId        String?
+  participant      TrialParticipant? @relation(fields: [participantId], references: [participantId])
+  participantId    String?
+
+  status           AgentRunStatus  @default(RUNNING)
+  cancelRequested  Boolean         @default(false) // butoni "Stop" te Agent Runs e vendos këtë; kontrollohet te checkpoints gjatë ekzekutimit
+  searchQueries    String[]        @default([])
+  resultsCount     Int             @default(0)
+  uniqueCandidates Int             @default(0)
+  qualifiedCount   Int             @default(0)
+  rejectedCount    Int             @default(0)
+  emailsSent       Int             @default(0)
+
+  startedAt        DateTime        @default(now())
+  finishedAt       DateTime?
+  durationMs       Int?
+  error            String?
+
+  leads            Lead[]
+  searches         SearchLog[]
+
+  @@index([sourceType, sponsorId])
+  @@index([sourceType, participantId])
+  @@index([startedAt])
+  // Statistika të strukturuara të run-it (për dashboard): kandidatë, refuzime sipas arsyes, thirrje AI, shënime
+  stats               Json?
+}
+
+// Çdo thirrje individuale SerpApi — gjurmueshmëri sipas owner-it, siç u
+// kërkua eksplicit ("sa searches bëri secili sponsor/participant").
+model SearchLog {
+  id            String         @id @default(uuid())
+  run           AgentRun?      @relation(fields: [runId], references: [id])
+  runId         String?
+  sourceType    LeadSourceType
+  sponsorId     String?
+  participantId String?
+  query         String
+  purpose       String         // "sponsor_daily_lead_generation" | "participant_trial_lead_generation"
+  resultsCount  Int            @default(0)
+  durationMs    Int?
+  status        String         @default("ok") // ok | error
+  error         String?
+  createdAt     DateTime       @default(now())
+
+  @@index([sourceType, sponsorId])
+  @@index([sourceType, participantId])
+  @@index([createdAt])
+}
+
+// Gjurmim i çdo email-i të dërguar/dështuar — kërkuar eksplicit për
+// observability ("Did an email get sent? If not, why not?").
+model EmailLog {
+  id        String    @id @default(uuid())
+  leadId    String?
+  recipient String
+  subject   String
+  status    String    // "draft" | "sent" | "failed" | "bounced" | "replied"
+  error     String?
+  createdAt DateTime  @default(now())
+  sentAt    DateTime?
+
+  @@index([status])
+  @@index([leadId])
+  @@index([createdAt])
+}
+
+// Rate limiting i mbështetur në DB (jo memorie/Redis — funksionon besueshëm
+// mes instancash serverless të ndryshme të Vercel). Dritare fikse: çdo "key"
+// (p.sh. "login:1.2.3.4") numërohet brenda një dritareje kohore.
+model RateLimitEntry {
+  id          String   @id @default(uuid())
+  key         String   @unique
+  count       Int      @default(1)
+  windowStart DateTime @default(now())
+}
+
+// "KUJTESA" E AGJENTIT — mundëson përshtatje sjelljeje sipas feedback-ut,
+// PA Groq (thjesht pikë-sistem/rregulla, konsistente me pjesën tjetër të
+// motorëve). Për çdo (participant, industri) mbahet një "score" që rritet
+// me feedback pozitiv (converted/relevant) dhe bie me feedback negativ
+// (not_relevant/no_response). Përdoret te daily-leads/route.ts për të:
+// (a) kërkuar MË SHUMË në industri që kanë sjellë "converted"/"relevant",
+// (b) ndaluar/ulur kërkimin në industri të shënuara "not_relevant" përsëri
+//     e përsëri — pikërisht "mësimi nga feedback-u" i kërkuar.
+model IndustryFeedbackScore {
+  id            String   @id @default(uuid())
+  participantId String
+  industry      String   // vlera e njëjtë si Lead.industryMatched
+  score         Int      @default(0)
+  updatedAt     DateTime @updatedAt
+
+  @@unique([participantId, industry])
+  @@index([participantId])
+}
+
+// abonimi, shtim/ndryshim/fshirje sponsori. E domosdoshme për transparencë
+// dhe gjurmueshmëri, edhe me 1 admin të vetëm.
+model AdminActionLog {
+  id        String   @id @default(uuid())
+  action    String   // "toggle_mode" | "activate_subscription" | "sponsor_added" | "sponsor_updated" | "sponsor_deleted"
+  detail    String
+  createdAt DateTime @default(now())
+
+  @@index([createdAt])
+}
+
+// Njoftimet/flamujt për ty (adminin) — burimi për dashboard-in real-time.
+model AdminNotification {
+  id             String            @id @default(uuid())
+  participant    TrialParticipant  @relation(fields: [participantId], references: [participantId])
+  participantId  String
+  type           String            // "trial_started" | "trial_ending_soon" | "no_feedback_streak" | "converted" | "error"
+  severity       String            @default("info") // info | warning | critical
+  message        String
+  read           Boolean           @default(false)
+  createdAt      DateTime          @default(now())
+
+  @@index([read, createdAt])
+}
+
+
+// Lista globale e bllokimit — adresa (ose domain "@kompania.al") që s'duhen
+// kontaktuar më kurrë. Plotësohet nga /unsubscribe, nga përgjigjet negative
+// dhe manualisht nga admini.
+model SuppressedEmail {
+  id        String   @id @default(uuid())
+  email     String   @unique // adresë e plotë ose "@domain"
+  reason    String   // "unsubscribed" | "negative_reply" | "manual" | "bounced"
+  createdAt DateTime @default(now())
+}
+
+// Kujtesa e kandidatëve të vlerësuar: çdo kompani që u analizua për një
+// pjesëmarrës ruhet me verdiktin. Kështu NUK i analizojmë sërish çdo ditë të
+// njëjtat kompani të refuzuara (kursen SerpApi/Groq/kohë) dhe dashboard-i
+// tregon pse u refuzua secila.
+model CandidateEvaluation {
+  id            String   @id @default(uuid())
+  participantId String
+  website       String
+  companyName   String
+  score         Int      // 0-100
+  verdict       String   // "accepted" | "low_fit" | "competitor" | "not_a_business" | "no_contact" | "unreachable"
+  reason        String?
+  createdAt     DateTime @default(now())
+
+  @@unique([participantId, website])
+  @@index([participantId, verdict])
+}
+
+
+// Çmimi vjetor + promocioni aktual — vendoset nga admini te dashboard (tab "Pricing").
+// Rresht i vetëm (singleton). Çmimi që paguan klienti llogaritet te lib/pricing.ts.
+model PricingSettings {
+  id               String    @id @default("singleton")
+  standardPriceEur Int       @default(600)
+  promoPriceEur    Int?      // p.sh. 500
+  promoActive      Boolean   @default(false)
+  promoLabel       String?   // p.sh. "Black Friday"
+  promoEndsAt      DateTime? // pas kësaj date promocioni mbyllet vetë
+  updatedAt        DateTime  @updatedAt
+}
+
+// Kode promocionale me çmim të caktuar (p.sh. "FRIEND500" -> 500€). Opsionale.
+model PromoCode {
+  id        String    @id @default(uuid())
+  code      String    @unique // ruhet me shkronja të mëdha
+  priceEur  Int
+  maxUses   Int?      // null = pa limit
+  uses      Int       @default(0)
+  expiresAt DateTime?
+  active    Boolean   @default(true)
+  note      String?
+  createdAt DateTime  @default(now())
+}
+
+// Çdo pagesë e marrë (Stripe ose manuale). "reference" është unike -> webhook-u
+// s'e numëron dy herë të njëjtën pagesë (idempotencë).
+model Payment {
+  id            String   @id @default(uuid())
+  participantId String
+  amountEur     Int
+  provider      String   // "stripe" | "manual"
+  reference     String   @unique
+  promoCode     String?
+  months        Int      @default(12)
+  invoiceId     String?
+  periodStart   DateTime
+  periodEnd     DateTime
+  createdAt     DateTime @default(now())
+
+  @@index([participantId])
+  @@index([createdAt])
+}
+
+
+// Të dhënat e kompanisë tënde për faturat/kontratat + llogaritë bankare + periudhat e lejuara.
+// Plotësohet nga dashboard (tab "Pricing & revenue" -> Billing settings). Rresht i vetëm.
+model BillingSettings {
+  id               String   @id @default("singleton")
+  companyName      String   @default("")
+  legalAddress     String   @default("")
+  taxId            String   @default("") // NIPT/NUI
+  email            String   @default("")
+  phone            String   @default("")
+  website          String   @default("")
+  // [{ bankName, accountHolder, iban, swift, currency }]
+  bankAccounts     Json     @default("[]")
+  vatRate          Int      @default(0)    // në %, 0 = pa TVSH
+  pricesIncludeVat Boolean  @default(true)
+  invoicePrefix    String   @default("INV")
+  invoiceTitle     String   @default("Proforma Invoice")
+  invoiceNotes     String   @default("")
+  allowedMonths    String   @default("12") // p.sh. "6,12,24"
+  dueDays          Int      @default(7)
+  contractTemplate String   @default("")   // bosh = shablloni standard
+  governingLaw     String   @default("the laws of the Republic of Albania")
+  contractCity     String   @default("Tirana")
+  updatedAt        DateTime @updatedAt
+}
+
+// Faturë me numërim vijues (INV-2026-0001). Krijohet kur klienti zgjedh mënyrën e pagesës.
+// Mban "snapshot" të blerësit dhe pranimin e kontratës (koha + IP) — baza e kontratës elektronike.
+model Invoice {
+  id               String    @id @default(uuid())
+  number           String    @unique
+  year             Int
+  seq              Int
+  participantId    String
+  status           String    @default("issued") // issued | paid | void
+  method           String    // card | bank | manual
+  provider         String?   // pok | mock | null
+  externalId       String?   // id e porosisë te ofruesi
+  months           Int
+  currency         String    @default("EUR")
+  grossCents       Int
+  netCents         Int
+  vatCents         Int
+  vatRate          Int       @default(0)
+  promoCode        String?
+  reference        String
+  buyerName        String
+  buyerEmail       String
+  buyerCompany     String?
+  buyerAddress     String?
+  buyerTaxId       String?
+  buyerCountry     String?
+  termsAcceptedAt  DateTime?
+  termsAcceptedIp  String?
+  issuedAt         DateTime  @default(now())
+  dueAt            DateTime
+  paidAt           DateTime?
+  periodStart      DateTime?
+  periodEnd        DateTime?
+  createdAt        DateTime  @default(now())
+
+  @@unique([year, seq])
+  @@index([participantId])
+  @@index([status])
+}
